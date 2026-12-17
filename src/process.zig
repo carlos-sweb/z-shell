@@ -266,6 +266,26 @@ pub fn exec(
         child.kill(io);
     };
 
+    if (comptime is_posix) {
+        return execPosixPoll(
+            allocator,
+            io,
+            &child,
+            child_id,
+            own_pgid,
+            &stdin_file,
+            &stdout_file,
+            &stderr_file,
+            options.stdin,
+            &stdout_collector,
+            &stderr_collector,
+            options.limits.max_output_bytes,
+            options.overflow,
+            effective_timeout_ms,
+            &reaped,
+        );
+    }
+
     var watchdog_state: WatchdogState = .{
         .child_id = child_id,
         .own_pgid = own_pgid,
@@ -401,6 +421,414 @@ fn toStdIo(mode: OutputMode) std.process.SpawnOptions.StdIo {
     };
 }
 
+pub fn setNonBlocking(fd: std.posix.fd_t) void {
+    const fl_rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+    if (std.posix.errno(fl_rc) != .SUCCESS) return;
+    const fl_flags: usize = @intCast(fl_rc);
+    const nonblock_bit: usize = @as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK");
+    _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, fl_flags | nonblock_bit);
+}
+
+pub const NonBlockingWriteResult = union(enum) {
+    wrote: usize,
+    would_block,
+    closed,
+};
+
+pub fn writeNonBlocking(fd: std.posix.fd_t, data: []const u8) NonBlockingWriteResult {
+    if (data.len == 0) return .{ .wrote = 0 };
+    const max_count: usize = switch (builtin.os.tag) {
+        .linux => 0x7ffff000,
+        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => std.math.maxInt(i32),
+        else => std.math.maxInt(isize),
+    };
+    while (true) {
+        const rc = std.posix.system.write(fd, data.ptr, @min(data.len, max_count));
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return .{ .wrote = @intCast(rc) },
+            .INTR => continue,
+            .AGAIN => return .would_block,
+            else => return .closed,
+        }
+    }
+}
+
+pub fn remainingPollTimeoutMs(
+    io: std.Io,
+    start_time: ?std.Io.Timestamp,
+    timeout_ms: u64,
+) ?i32 {
+    const start = start_time orelse return -1;
+    const elapsed_raw = start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds();
+    const elapsed: u64 = if (elapsed_raw < 0) 0 else @intCast(elapsed_raw);
+    if (elapsed >= timeout_ms) return null;
+    const rem = timeout_ms - elapsed;
+    return @intCast(@min(rem, @as(u64, std.math.maxInt(i32))));
+}
+
+fn appendCollectorChunk(
+    allocator: std.mem.Allocator,
+    collector: *PipeCollector,
+    chunk: []const u8,
+    max_bytes: usize,
+    overflow: OverflowBehavior,
+    child_id: ?ChildId,
+    own_pgid: bool,
+) bool {
+    const current_len = collector.list.items.len;
+    if (current_len >= max_bytes) {
+        switch (overflow) {
+            .err => {
+                collector.err = error.OutputLimitExceeded;
+                killTarget(child_id, own_pgid);
+                return false;
+            },
+            .truncate => {
+                collector.truncated = true;
+                return true;
+            },
+        }
+    }
+
+    const remaining = max_bytes - current_len;
+    if (chunk.len <= remaining) {
+        collector.list.appendSlice(allocator, chunk) catch {
+            collector.err = error.OutOfMemory;
+            killTarget(child_id, own_pgid);
+            return false;
+        };
+        return true;
+    }
+
+    switch (overflow) {
+        .err => {
+            collector.err = error.OutputLimitExceeded;
+            killTarget(child_id, own_pgid);
+            return false;
+        },
+        .truncate => {
+            if (remaining > 0) {
+                collector.list.appendSlice(allocator, chunk[0..remaining]) catch {
+                    collector.err = error.OutOfMemory;
+                    killTarget(child_id, own_pgid);
+                    return false;
+                };
+            }
+            collector.truncated = true;
+            return true;
+        },
+    }
+}
+
+fn drainPosixPipe(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    file_slot: *?std.Io.File,
+    collector: *PipeCollector,
+    max_bytes: usize,
+    overflow: OverflowBehavior,
+    child_id: ?ChildId,
+    own_pgid: bool,
+) void {
+    const f = file_slot.* orelse return;
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(f.handle, &buf) catch |err| switch (err) {
+            error.WouldBlock => return,
+            else => {
+                collector.err = error.IoError;
+                f.close(io);
+                file_slot.* = null;
+                return;
+            },
+        };
+        if (n == 0) {
+            f.close(io);
+            file_slot.* = null;
+            return;
+        }
+        if (!appendCollectorChunk(allocator, collector, buf[0..n], max_bytes, overflow, child_id, own_pgid)) {
+            f.close(io);
+            file_slot.* = null;
+            return;
+        }
+    }
+}
+
+pub fn statusToTermPosix(status: u32) std.process.Child.Term {
+    return if (std.posix.W.IFEXITED(status))
+        .{ .exited = std.posix.W.EXITSTATUS(status) }
+    else if (std.posix.W.IFSIGNALED(status))
+        .{ .signal = std.posix.W.TERMSIG(status) }
+    else if (std.posix.W.IFSTOPPED(status))
+        .{ .stopped = std.posix.W.STOPSIG(status) }
+    else
+        .{ .unknown = status };
+}
+
+fn waitChildWithTimeoutPosix(
+    io: std.Io,
+    child: *std.process.Child,
+    child_id: ?ChildId,
+    own_pgid: bool,
+    start_time: std.Io.Timestamp,
+    timeout_ms: u64,
+    reaped: *bool,
+) ExecError!std.process.Child.Term {
+    const pid = child_id orelse {
+        const term = child.wait(io) catch |err| return mapWaitError(err);
+        reaped.* = true;
+        return term;
+    };
+
+    var status: if (builtin.link_libc) c_int else i32 = 0;
+    while (true) {
+        const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                if (rc > 0) {
+                    reaped.* = true;
+                    child.id = null;
+                    return statusToTermPosix(@bitCast(status));
+                }
+            },
+            .INTR => continue,
+            else => {
+                const term = child.wait(io) catch |err| return mapWaitError(err);
+                reaped.* = true;
+                return term;
+            },
+        }
+
+        const rem = remainingPollTimeoutMs(io, start_time, timeout_ms) orelse {
+            killTarget(child_id, own_pgid);
+            child.kill(io);
+            reaped.* = true;
+            return error.Timeout;
+        };
+        const step_ms: i32 = @min(rem, 5);
+        _ = std.posix.poll(&.{}, step_ms) catch {};
+    }
+}
+
+fn execPosixPoll(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    child: *std.process.Child,
+    child_id: ?ChildId,
+    own_pgid: bool,
+    stdin_file: *?std.Io.File,
+    stdout_file: *?std.Io.File,
+    stderr_file: *?std.Io.File,
+    stdin_opt: ?[]const u8,
+    stdout_collector: *PipeCollector,
+    stderr_collector: *PipeCollector,
+    max_output_bytes: usize,
+    overflow: OverflowBehavior,
+    effective_timeout_ms: u64,
+    reaped: *bool,
+) ExecError!ExecResult {
+    const stdin_bytes: []const u8 = stdin_opt orelse &.{};
+    var stdin_offset: usize = 0;
+
+    if (stdin_file.*) |f| {
+        if (stdin_bytes.len == 0) {
+            f.close(io);
+            stdin_file.* = null;
+        } else {
+            setNonBlocking(f.handle);
+        }
+    }
+    if (stdout_file.*) |f| setNonBlocking(f.handle);
+    if (stderr_file.*) |f| setNonBlocking(f.handle);
+
+    const start_time: ?std.Io.Timestamp = if (effective_timeout_ms > 0)
+        std.Io.Clock.now(.awake, io)
+    else
+        null;
+
+    var timed_out = false;
+
+    while (stdin_file.* != null or stdout_file.* != null or stderr_file.* != null) {
+        var pfds: [3]std.posix.pollfd = undefined;
+        var nfds: usize = 0;
+        var stdin_idx: ?usize = null;
+        var stdout_idx: ?usize = null;
+        var stderr_idx: ?usize = null;
+
+        if (stdin_file.*) |f| {
+            stdin_idx = nfds;
+            pfds[nfds] = .{ .fd = f.handle, .events = std.posix.POLL.OUT, .revents = 0 };
+            nfds += 1;
+        }
+        if (stdout_file.*) |f| {
+            stdout_idx = nfds;
+            pfds[nfds] = .{ .fd = f.handle, .events = std.posix.POLL.IN, .revents = 0 };
+            nfds += 1;
+        }
+        if (stderr_file.*) |f| {
+            stderr_idx = nfds;
+            pfds[nfds] = .{ .fd = f.handle, .events = std.posix.POLL.IN, .revents = 0 };
+            nfds += 1;
+        }
+
+        const poll_timeout = remainingPollTimeoutMs(io, start_time, effective_timeout_ms) orelse {
+            timed_out = true;
+            killTarget(child_id, own_pgid);
+            break;
+        };
+
+        const ready = std.posix.poll(pfds[0..nfds], poll_timeout) catch return error.IoError;
+        if (ready == 0) {
+            if (effective_timeout_ms > 0) {
+                timed_out = true;
+                killTarget(child_id, own_pgid);
+                break;
+            }
+            continue;
+        }
+
+        if (stdin_idx) |idx| {
+            const rev = pfds[idx].revents;
+            if ((rev & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
+                if (stdin_file.*) |f| {
+                    f.close(io);
+                    stdin_file.* = null;
+                }
+            } else if ((rev & std.posix.POLL.OUT) != 0) {
+                if (stdin_file.*) |f| {
+                    while (stdin_offset < stdin_bytes.len) {
+                        switch (writeNonBlocking(f.handle, stdin_bytes[stdin_offset..])) {
+                            .wrote => |n| {
+                                stdin_offset += n;
+                                if (stdin_offset >= stdin_bytes.len) {
+                                    f.close(io);
+                                    stdin_file.* = null;
+                                    break;
+                                }
+                            },
+                            .would_block => break,
+                            .closed => {
+                                f.close(io);
+                                stdin_file.* = null;
+                                break;
+                            },
+                        }
+                    }
+                }
+            }
+        }
+
+        if (stdout_idx) |idx| {
+            const rev = pfds[idx].revents;
+            if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                drainPosixPipe(
+                    allocator,
+                    io,
+                    stdout_file,
+                    stdout_collector,
+                    max_output_bytes,
+                    overflow,
+                    child_id,
+                    own_pgid,
+                );
+            } else if ((rev & std.posix.POLL.NVAL) != 0) {
+                if (stdout_file.*) |f| {
+                    f.close(io);
+                    stdout_file.* = null;
+                }
+            }
+        }
+
+        if (stderr_idx) |idx| {
+            const rev = pfds[idx].revents;
+            if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                drainPosixPipe(
+                    allocator,
+                    io,
+                    stderr_file,
+                    stderr_collector,
+                    max_output_bytes,
+                    overflow,
+                    child_id,
+                    own_pgid,
+                );
+            } else if ((rev & std.posix.POLL.NVAL) != 0) {
+                if (stderr_file.*) |f| {
+                    f.close(io);
+                    stderr_file.* = null;
+                }
+            }
+        }
+
+        if (stdout_collector.err != null or stderr_collector.err != null) {
+            break;
+        }
+    }
+
+    if (stdin_file.*) |f| {
+        f.close(io);
+        stdin_file.* = null;
+    }
+    if (stdout_file.*) |f| {
+        f.close(io);
+        stdout_file.* = null;
+    }
+    if (stderr_file.*) |f| {
+        f.close(io);
+        stderr_file.* = null;
+    }
+
+    if (timed_out) {
+        killTarget(child_id, own_pgid);
+        child.kill(io);
+        reaped.* = true;
+        return error.Timeout;
+    }
+
+    if (stdout_collector.err) |pipe_err| {
+        killTarget(child_id, own_pgid);
+        child.kill(io);
+        reaped.* = true;
+        return mapPipeError(pipe_err);
+    }
+    if (stderr_collector.err) |pipe_err| {
+        killTarget(child_id, own_pgid);
+        child.kill(io);
+        reaped.* = true;
+        return mapPipeError(pipe_err);
+    }
+
+    const term = if (start_time) |st|
+        try waitChildWithTimeoutPosix(io, child, child_id, own_pgid, st, effective_timeout_ms, reaped)
+    else blk: {
+        const t = child.wait(io) catch |err| return mapWaitError(err);
+        reaped.* = true;
+        break :blk t;
+    };
+
+    const stdout_slice: []u8 = if (stdout_collector.list.items.len > 0)
+        try stdout_collector.list.toOwnedSlice(allocator)
+    else
+        &.{};
+    errdefer if (stdout_slice.len > 0) allocator.free(stdout_slice);
+
+    const stderr_slice: []u8 = if (stderr_collector.list.items.len > 0)
+        try stderr_collector.list.toOwnedSlice(allocator)
+    else
+        &.{};
+
+    const status = mapTerm(term);
+    return .{
+        .exit_code = status.exit_code,
+        .signal = status.signal,
+        .stdout = stdout_slice,
+        .stderr = stderr_slice,
+        .stdout_truncated = stdout_collector.truncated,
+        .stderr_truncated = stderr_collector.truncated,
+    };
+}
+
 fn watchdogTask(io: std.Io, state: *WatchdogState) void {
     const clamped_ms: i64 = @intCast(@min(state.timeout_ms, @as(u64, std.math.maxInt(i64))));
     io.sleep(.fromMilliseconds(clamped_ms), .awake) catch {
@@ -527,7 +955,7 @@ pub fn mapTerm(term: std.process.Child.Term) TermStatus {
 fn signalToU32(sig: anytype) u32 {
     const T = @TypeOf(sig);
     return switch (@typeInfo(T)) {
-        .@"enum" => @intCast(@intFromEnum(sig)),
+        .@"enum" => @intCast(@backingInt(sig)),
         .int => @intCast(sig),
         else => @compileError("unsupported signal type"),
     };

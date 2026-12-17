@@ -1,3 +1,4 @@
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -6,7 +7,7 @@
 
 int main(void) {
     assert(zshell_abi_version() == ZSHELL_ABI_VERSION);
-    assert(strcmp(zshell_version_string(), "0.1.0") == 0);
+    assert(strcmp(zshell_version_string(), "0.1.1") == 0);
     assert(strcmp(zshell_err_string(ZSHELL_OK), "ok") == 0);
 
     zshell_ctx_t *ctx = zshell_ctx_create();
@@ -40,6 +41,62 @@ int main(void) {
     assert(res.stdout_data != NULL);
     assert(strcmp((const char *)res.stdout_data, "safe; echo injected\n") == 0);
     zshell_result_free(&res);
+
+    /* 3. Multi-stage pipeline (regression test for zero-libc static libzshell.a) */
+    const char *pipe_script = "echo hello-pipe | cat";
+    err = zshell_ctx_exec_script(ctx, pipe_script, strlen(pipe_script), NULL, &res);
+    assert(err == ZSHELL_OK);
+    assert(res.exit_code == 0);
+    assert(res.stdout_data != NULL);
+    assert(strcmp((const char *)res.stdout_data, "hello-pipe\n") == 0);
+    zshell_result_free(&res);
+
+    /* 4. Stdin piping into builtin cat */
+    const char *stdin_payload = "piped-stdin-data\n";
+    zshell_options_t stdin_opts;
+    memset(&stdin_opts, 0, sizeof(stdin_opts));
+    stdin_opts.abi_version = ZSHELL_ABI_VERSION;
+    stdin_opts.stdin_data = (const uint8_t *)stdin_payload;
+    stdin_opts.stdin_len = strlen(stdin_payload);
+    err = zshell_ctx_exec_script(ctx, "cat", 3, &stdin_opts, &res);
+    assert(err == ZSHELL_OK);
+    assert(res.exit_code == 0);
+    assert(res.stdout_data != NULL);
+    assert(strcmp((const char *)res.stdout_data, stdin_payload) == 0);
+    zshell_result_free(&res);
+
+#if !defined(_WIN32)
+    /* 5. Direct external binary execution via argv + PATH inheritance */
+    const char *argv_echo[3] = { "echo", "argv-ok", NULL };
+    err = zshell_ctx_exec_argv(ctx, argv_echo, 2, NULL, &res);
+    assert(err == ZSHELL_OK);
+    assert(res.exit_code == 0);
+    assert(res.stdout_data != NULL);
+    assert(strcmp((const char *)res.stdout_data, "argv-ok\n") == 0);
+    zshell_result_free(&res);
+
+    /* 6. External binary with stdin piping via argv (/bin/cat or cat in PATH) */
+    const char *argv_cat[2] = { "cat", NULL };
+    err = zshell_ctx_exec_argv(ctx, argv_cat, 1, &stdin_opts, &res);
+    assert(err == ZSHELL_OK);
+    assert(res.exit_code == 0);
+    assert(res.stdout_data != NULL);
+    assert(strcmp((const char *)res.stdout_data, stdin_payload) == 0);
+    zshell_result_free(&res);
+
+    /* 7. Infinite producer + early-exit downstream (real backpressure + SIGPIPE) */
+    const char *inf_pipe = "yes | head -n 1";
+    zshell_options_t pipe_opts;
+    memset(&pipe_opts, 0, sizeof(pipe_opts));
+    pipe_opts.abi_version = ZSHELL_ABI_VERSION;
+    pipe_opts.timeout_ms = 5000;
+    err = zshell_ctx_exec_script(ctx, inf_pipe, strlen(inf_pipe), &pipe_opts, &res);
+    assert(err == ZSHELL_OK);
+    assert(res.exit_code == 0);
+    assert(res.stdout_data != NULL);
+    assert(strcmp((const char *)res.stdout_data, "y\n") == 0);
+    zshell_result_free(&res);
+#endif
 
     zshell_ctx_destroy(ctx);
     zshell_ctx_destroy(NULL);

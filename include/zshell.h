@@ -28,7 +28,7 @@ extern "C" {
 
 #define ZSHELL_VERSION_MAJOR 0u
 #define ZSHELL_VERSION_MINOR 1u
-#define ZSHELL_VERSION_PATCH 0u
+#define ZSHELL_VERSION_PATCH 1u
 
 /** Default per-stream output capture limit (16 MiB). */
 #define ZSHELL_DEFAULT_MAX_OUTPUT_BYTES (16u * 1024u * 1024u)

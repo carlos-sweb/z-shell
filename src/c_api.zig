@@ -13,7 +13,7 @@ const lexer_mod = @import("lexer.zig");
 const eval_mod = @import("eval.zig");
 
 pub const ABI_VERSION: u32 = 1;
-pub const VERSION_STRING: [*:0]const u8 = "0.1.0";
+pub const VERSION_STRING: [*:0]const u8 = "0.1.1";
 
 pub const OPT_NONE: u32 = 0;
 pub const OPT_STDOUT_INHERIT: u32 = 1 << 0;
@@ -92,6 +92,20 @@ fn cAllocator() std.mem.Allocator {
     return if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
 }
 
+fn initThreaded(allocator: std.mem.Allocator, host_env: std.process.Environ) std.Io.Threaded {
+    if (comptime builtin.os.tag == .windows) {
+        return .init(allocator, .{ .environ = host_env });
+    }
+    // On POSIX, all process/pipeline I/O uses zero-thread non-blocking poll(),
+    // so `init_single_threaded` avoids thread pools, signal handler overrides,
+    // and zero-libc TLS issues in static libraries.
+    var t: std.Io.Threaded = .init_single_threaded;
+    t.allocator = allocator;
+    t.environ = .{ .process_environ = host_env };
+    t.environ_initialized = host_env.block.isEmpty();
+    return t;
+}
+
 pub export fn zshell_abi_version() callconv(.c) u32 {
     return ABI_VERSION;
 }
@@ -122,9 +136,7 @@ pub export fn zshell_ctx_create() callconv(.c) ?*ZshellCtx {
     const host_env = env_mod.hostEnviron();
     impl.* = .{
         .host_env = host_env,
-        .threaded = .init(allocator, .{
-            .environ = host_env,
-        }),
+        .threaded = initThreaded(allocator, host_env),
     };
     return @ptrCast(impl);
 }
@@ -171,9 +183,7 @@ pub export fn zshell_exec_argv(
 
     const allocator = cAllocator();
     const host_env = env_mod.hostEnviron();
-    var threaded: std.Io.Threaded = .init(allocator, .{
-        .environ = host_env,
-    });
+    var threaded = initThreaded(allocator, host_env);
     defer threaded.deinit();
 
     return execArgvImpl(
@@ -222,9 +232,7 @@ pub export fn zshell_exec_script(
 
     const allocator = cAllocator();
     const host_env = env_mod.hostEnviron();
-    var threaded: std.Io.Threaded = .init(allocator, .{
-        .environ = host_env,
-    });
+    var threaded = initThreaded(allocator, host_env);
     defer threaded.deinit();
 
     return execScriptImpl(
@@ -282,9 +290,7 @@ pub export fn zshell_exec_template(
 
     const allocator = cAllocator();
     const host_env = env_mod.hostEnviron();
-    var threaded: std.Io.Threaded = .init(allocator, .{
-        .environ = host_env,
-    });
+    var threaded = initThreaded(allocator, host_env);
     defer threaded.deinit();
 
     return execTemplateImpl(
@@ -493,7 +499,8 @@ fn execArgvImpl(
         return .invalid_arg;
     }
 
-    var parsed_opts = switch (parseCommonOptions(allocator, host_env, options_ptr, false)) {
+    const need_proc_env = comptime (builtin.os.tag == .linux and !builtin.link_libc);
+    var parsed_opts = switch (parseCommonOptions(allocator, host_env, options_ptr, need_proc_env)) {
         .ok => |o| o,
         .err => |e| return e,
     };

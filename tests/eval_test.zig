@@ -366,3 +366,18 @@ test "eval: timeout and max_output_bytes enforcement across pipelines" {
         try std.testing.expect(res.stdout_truncated);
     }
 }
+
+test "eval: infinite producer pipeline terminates cleanly on downstream early exit (SIGPIPE)" {
+    if (is_windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var res = try zshell.execScript(allocator, io, "yes | head -n 1", .{
+        .timeout_ms = 5000,
+    });
+    defer res.deinit(allocator);
+
+    try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+    try std.testing.expectEqualStrings("y\n", res.stdout);
+}

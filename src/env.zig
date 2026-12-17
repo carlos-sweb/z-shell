@@ -34,8 +34,16 @@ pub const VirtualEnv = struct {
     }
 
     /// Creates an isolated environment populated from a `std.process.Environ` block.
+    /// On Linux zero-libc builds where `std.c.environ` is unavailable, falls back to
+    /// reading `/proc/self/environ` so host `PATH` and env vars are still inherited.
     pub fn initFromEnviron(allocator: std.mem.Allocator, environ: std.process.Environ) !VirtualEnv {
-        const vars = try environ.createMap(allocator);
+        var vars = try environ.createMap(allocator);
+        errdefer vars.deinit();
+        if (comptime builtin.os.tag == .linux and !builtin.link_libc) {
+            if (vars.count() == 0) {
+                populateFromProcSelfEnviron(allocator, &vars);
+            }
+        }
         return .{
             .allocator = allocator,
             .cwd = null,
@@ -202,6 +210,36 @@ fn validateKey(key: []const u8) EnvError!void {
 
 fn validateValue(value: []const u8) EnvError!void {
     if (std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidEnvValue;
+}
+
+fn populateFromProcSelfEnviron(allocator: std.mem.Allocator, vars: *std.process.Environ.Map) void {
+    const fd = std.posix.openat(
+        std.posix.AT.FDCWD,
+        "/proc/self/environ",
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    ) catch return;
+    defer _ = std.posix.system.close(fd);
+
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(allocator);
+
+    const max_environ_bytes: usize = 2 * 1024 * 1024;
+    var chunk: [4096]u8 = undefined;
+    while (raw.items.len < max_environ_bytes) {
+        const n = std.posix.read(fd, &chunk) catch break;
+        if (n == 0) break;
+        const take = @min(n, max_environ_bytes - raw.items.len);
+        raw.appendSlice(allocator, chunk[0..take]) catch return;
+    }
+
+    var it = std.mem.splitScalar(u8, raw.items, 0);
+    while (it.next()) |entry| {
+        if (entry.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+        if (eq == 0) continue;
+        vars.put(entry[0..eq], entry[eq + 1 ..]) catch return;
+    }
 }
 
 test "VirtualEnv set, get, unset, clone, and cwd resolution" {

@@ -1191,6 +1191,20 @@ const Evaluator = struct {
             }
         }
 
+        // POSIX zero-thread sequential pipeline path (avoids io.concurrent / TLS issues
+        // in zero-libc static libraries such as libzshell.a).
+        if (comptime is_posix) {
+            return self.evalPipelinePosix(
+                pipeline,
+                stage_builtins,
+                stage_argvs,
+                plans,
+                &input_files,
+                &output_files,
+                depth,
+            );
+        }
+
         // 2. Allocate stage runtime tracking, kill group, inter-stage pipe sinks, and builtin contexts.
         const kill_entries = try self.allocator.alloc(KillEntry, n);
         defer self.allocator.free(kill_entries);
@@ -1641,6 +1655,794 @@ const Evaluator = struct {
         }
 
         return final_status;
+    }
+
+    fn evalPipelinePosix(
+        self: *Evaluator,
+        pipeline: ast_mod.Pipeline,
+        stage_builtins: []const ?builtins_mod.BuiltinId,
+        stage_argvs: []const ?[]const []const u8,
+        plans: []const StagePlan,
+        input_files: *std.ArrayList(?std.Io.File),
+        output_files: *std.ArrayList(*SharedOutputFile),
+        depth: u32,
+    ) EvalError!process_mod.TermStatus {
+        const n = pipeline.stages.len;
+        const statuses = try self.allocator.alloc(process_mod.TermStatus, n);
+        defer self.allocator.free(statuses);
+
+        var prev_pipe_buf: ?[]u8 = null;
+        defer if (prev_pipe_buf) |b| self.allocator.free(b);
+
+        const max_bytes = self.options.limits.max_output_bytes;
+        const overflow = self.options.overflow;
+
+        var i: usize = 0;
+        while (i < n) {
+            _ = try self.remainingTimeoutMs();
+
+            var next_pipe_col: SharedCollector = .{};
+            defer next_pipe_col.collector.list.deinit(self.allocator);
+
+            var next_idx: usize = i + 1;
+
+            if (stage_builtins[i]) |builtin_id| {
+                const stage = pipeline.stages[i];
+                const plan = plans[i];
+
+                const redir_in: ?std.Io.File = switch (plan.input) {
+                    .redir_file => |file_idx| blk: {
+                        const f = input_files.items[file_idx];
+                        input_files.items[file_idx] = null;
+                        break :blk f;
+                    },
+                    else => null,
+                };
+                defer if (redir_in) |f| f.close(self.io);
+
+                const deadline = self.currentDeadline();
+                var reader_state = BuiltinReaderState{
+                    .io = self.io,
+                    .deadline = deadline,
+                    .kind = switch (plan.input) {
+                        .ignore => .empty,
+                        .inherit => .inherit,
+                        .caller_bytes => |bytes| .{ .bytes = .{ .data = bytes } },
+                        .prev_pipe => .{ .bytes = .{ .data = prev_pipe_buf orelse &.{} } },
+                        .redir_file => if (redir_in) |f| .{ .file = f } else .empty,
+                    },
+                };
+
+                const stdout_out_file: ?*SharedOutputFile = switch (plan.stdout_dest) {
+                    .file => |idx| output_files.items[idx],
+                    else => null,
+                };
+                const stderr_out_file: ?*SharedOutputFile = switch (plan.stderr_dest) {
+                    .file => |idx| output_files.items[idx],
+                    else => null,
+                };
+
+                var stdout_writer = BuiltinWriterState{
+                    .io = self.io,
+                    .allocator = self.allocator,
+                    .dest = if (plan.stdout_dest == .next_pipe) .capture_stdout else plan.stdout_dest,
+                    .stdout_col = if (plan.stdout_dest == .next_pipe) &next_pipe_col else self.stdout_col,
+                    .stderr_col = self.stderr_col,
+                    .out_file = stdout_out_file,
+                    .pipe_sink = null,
+                    .max_bytes = max_bytes,
+                    .overflow = overflow,
+                    .kill_group = null,
+                    .deadline = deadline,
+                };
+
+                var stderr_writer = BuiltinWriterState{
+                    .io = self.io,
+                    .allocator = self.allocator,
+                    .dest = if (plan.stderr_dest == .next_pipe) .capture_stdout else plan.stderr_dest,
+                    .stdout_col = if (plan.stderr_dest == .next_pipe) &next_pipe_col else self.stdout_col,
+                    .stderr_col = self.stderr_col,
+                    .out_file = stderr_out_file,
+                    .pipe_sink = null,
+                    .max_bytes = max_bytes,
+                    .overflow = overflow,
+                    .kill_group = null,
+                    .deadline = deadline,
+                };
+
+                var stage_env = try self.buildStageEnv(stage.assignments, depth);
+                defer stage_env.deinit();
+
+                var ctx = builtins_mod.Context{
+                    .allocator = self.allocator,
+                    .io = self.io,
+                    .env = &stage_env,
+                    .allow_cwd_mutation = false,
+                    .deadline = deadline,
+                    .stdin = reader_state.streamReader(),
+                    .stdout = stdout_writer.streamWriter(),
+                    .stderr = stderr_writer.streamWriter(),
+                };
+
+                const raw_code = builtins_mod.run(builtin_id, &ctx, stage_argvs[i].?) catch |err| {
+                    return mapBuiltinError(err);
+                };
+                statuses[i] = .{
+                    .exit_code = raw_code,
+                    .signal = null,
+                };
+            } else {
+                // Find maximal contiguous segment of external stages and run all of them
+                // concurrently in a single zero-thread POSIX poll() multiplexer.
+                var seg_end = i + 1;
+                while (seg_end < n and stage_builtins[seg_end] == null) {
+                    seg_end += 1;
+                }
+                next_idx = seg_end;
+
+                try self.runExternalSegmentPosix(
+                    pipeline.stages[i..seg_end],
+                    stage_argvs[i..seg_end],
+                    plans[i..seg_end],
+                    input_files,
+                    output_files,
+                    prev_pipe_buf,
+                    &next_pipe_col,
+                    statuses[i..seg_end],
+                    depth,
+                );
+            }
+
+            if (self.stdout_col.collector.err) |pipe_err| {
+                return mapExecError(process_mod.mapPipeError(pipe_err));
+            }
+            if (self.stderr_col.collector.err) |pipe_err| {
+                return mapExecError(process_mod.mapPipeError(pipe_err));
+            }
+            if (next_pipe_col.collector.err) |pipe_err| {
+                return mapExecError(process_mod.mapPipeError(pipe_err));
+            }
+            for (output_files.items) |of| {
+                if (of.err) |file_err| {
+                    return file_err;
+                }
+            }
+
+            if (prev_pipe_buf) |old| {
+                self.allocator.free(old);
+                prev_pipe_buf = null;
+            }
+            if (next_idx < n and plans[next_idx].input == .prev_pipe) {
+                if (next_pipe_col.collector.truncated) {
+                    self.stdout_col.collector.truncated = true;
+                }
+                if (next_pipe_col.collector.list.items.len > 0) {
+                    prev_pipe_buf = try next_pipe_col.collector.list.toOwnedSlice(self.allocator);
+                }
+            }
+
+            i = next_idx;
+        }
+
+        var final_status = statuses[n - 1];
+        if (self.options.pipefail) {
+            var idx = n;
+            while (idx > 0) {
+                idx -= 1;
+                if (statuses[idx].exit_code != 0) {
+                    final_status = statuses[idx];
+                    break;
+                }
+            }
+        }
+
+        if (pipeline.negated) {
+            final_status = .{
+                .exit_code = if (final_status.exit_code == 0) 1 else 0,
+                .signal = null,
+            };
+        }
+
+        return final_status;
+    }
+
+    const PosixRingBuf = struct {
+        buf: [32 * 1024]u8 = undefined,
+        head: usize = 0,
+        len: usize = 0,
+        upstream_writers_open: u32 = 0,
+        downstream_closed: bool = false,
+
+        fn freeSpace(self: *const PosixRingBuf) usize {
+            return self.buf.len - self.len;
+        }
+
+        fn readableSlice(self: *const PosixRingBuf) []const u8 {
+            if (self.len == 0) return &.{};
+            const first = @min(self.len, self.buf.len - self.head);
+            return self.buf[self.head .. self.head + first];
+        }
+
+        fn consume(self: *PosixRingBuf, n: usize) void {
+            self.head = (self.head + n) % self.buf.len;
+            self.len -= n;
+        }
+
+        fn writeSlice(self: *PosixRingBuf, data: []const u8) usize {
+            const to_write = @min(data.len, self.buf.len - self.len);
+            if (to_write == 0) return 0;
+            const tail = (self.head + self.len) % self.buf.len;
+            const first = @min(to_write, self.buf.len - tail);
+            @memcpy(self.buf[tail .. tail + first], data[0..first]);
+            if (to_write > first) {
+                @memcpy(self.buf[0 .. to_write - first], data[first..to_write]);
+            }
+            self.len += to_write;
+            return to_write;
+        }
+    };
+
+    const PosixExtStage = struct {
+        child: std.process.Child,
+        child_id: ?process_mod.ChildId,
+        own_pgid: bool,
+        reaped: bool = false,
+        stdin_file: ?std.Io.File = null,
+        stdout_file: ?std.Io.File = null,
+        stderr_file: ?std.Io.File = null,
+        stdin_bytes: []const u8 = &.{},
+        stdin_owned: ?[]u8 = null,
+        stdin_offset: usize = 0,
+    };
+
+    const PosixFdKind = enum { stdin, stdout, stderr };
+    const PosixFdRef = struct {
+        stage: usize,
+        kind: PosixFdKind,
+    };
+
+    fn closeStagePipeFile(io: std.Io, slot: *?std.Io.File) void {
+        if (slot.*) |f| {
+            f.close(io);
+            slot.* = null;
+        }
+    }
+
+    fn killAndReapPosixStages(io: std.Io, stages: []PosixExtStage) void {
+        for (stages) |*st| {
+            closeStagePipeFile(io, &st.stdin_file);
+            closeStagePipeFile(io, &st.stdout_file);
+            closeStagePipeFile(io, &st.stderr_file);
+            if (!st.reaped) {
+                process_mod.killTarget(st.child_id, st.own_pgid);
+                st.child.kill(io);
+                st.reaped = true;
+            }
+        }
+    }
+
+    fn runExternalSegmentPosix(
+        self: *Evaluator,
+        seg_stages: []const ast_mod.SimpleCommand,
+        seg_argvs: []const ?[]const []const u8,
+        seg_plans: []const StagePlan,
+        input_files: *std.ArrayList(?std.Io.File),
+        output_files: *std.ArrayList(*SharedOutputFile),
+        prev_pipe_buf: ?[]u8,
+        next_pipe_col: *SharedCollector,
+        statuses_out: []process_mod.TermStatus,
+        depth: u32,
+    ) EvalError!void {
+        const m = seg_stages.len;
+        const max_bytes = self.options.limits.max_output_bytes;
+        const overflow = self.options.overflow;
+
+        var stages: std.ArrayList(PosixExtStage) = .empty;
+        try stages.ensureTotalCapacity(self.allocator, m);
+        defer {
+            killAndReapPosixStages(self.io, stages.items);
+            for (stages.items) |*st| {
+                if (st.stdin_owned) |b| self.allocator.free(b);
+            }
+            stages.deinit(self.allocator);
+        }
+
+        const ring_count = if (m > 1) m - 1 else 0;
+        const rings = try self.allocator.alloc(PosixRingBuf, ring_count);
+        defer self.allocator.free(rings);
+        for (rings) |*r| r.* = .{};
+
+        const resolved_cwd: std.process.Child.Cwd = if (self.effectiveCwd()) |path|
+            .{ .path = path }
+        else
+            .inherit;
+
+        // 1. Spawn all external stages in this segment concurrently with O_NONBLOCK pipes.
+        for (seg_stages, 0..) |stage, j| {
+            const plan = seg_plans[j];
+
+            var scoped_env: ?VirtualEnv = null;
+            defer if (scoped_env) |*ve| ve.deinit();
+
+            const env_map_ptr: ?*const std.process.Environ.Map = if (stage.assignments.len > 0) blk: {
+                var ve = try self.buildStageEnv(stage.assignments, depth);
+                errdefer ve.deinit();
+                scoped_env = ve;
+                break :blk scoped_env.?.environMap();
+            } else self.session_env.environMap();
+
+            var spawn_opts: std.process.SpawnOptions = .{
+                .argv = seg_argvs[j].?,
+                .cwd = resolved_cwd,
+                .environ_map = env_map_ptr,
+                .stdin = inputToStdIo(plan.input),
+                .stdout = destToStdIo(plan.stdout_dest, true),
+                .stderr = destToStdIo(plan.stderr_dest, false),
+            };
+
+            var own_pgid = false;
+            if (comptime @hasField(std.process.SpawnOptions, "pgid")) {
+                spawn_opts.pgid = 0;
+                own_pgid = true;
+            }
+
+            var child = std.process.spawn(self.io, spawn_opts) catch |err| {
+                return mapExecError(process_mod.mapSpawnError(err));
+            };
+
+            const child_id = process_mod.extractChildId(&child);
+            if (!own_pgid) {
+                if (child_id) |pid| {
+                    if (pid > 0) {
+                        own_pgid = process_mod.trySetPgid(pid);
+                    }
+                }
+            }
+
+            var stdin_file = child.stdin;
+            child.stdin = null;
+            var stdout_file = child.stdout;
+            child.stdout = null;
+            var stderr_file = child.stderr;
+            child.stderr = null;
+
+            var stdin_bytes: []const u8 = &.{};
+            var stdin_owned: ?[]u8 = null;
+
+            if (j == 0 or plan.input != .prev_pipe) {
+                switch (plan.input) {
+                    .caller_bytes => |bytes| stdin_bytes = bytes,
+                    .prev_pipe => stdin_bytes = prev_pipe_buf orelse &.{},
+                    .redir_file => |file_idx| {
+                        if (input_files.items[file_idx]) |f| {
+                            input_files.items[file_idx] = null;
+                            defer f.close(self.io);
+                            stdin_owned = try self.readStdinFilePosix(f);
+                            stdin_bytes = stdin_owned.?;
+                        }
+                    },
+                    .ignore, .inherit => {},
+                }
+                if (stdin_file) |f| {
+                    if (stdin_bytes.len == 0) {
+                        f.close(self.io);
+                        stdin_file = null;
+                    } else {
+                        process_mod.setNonBlocking(f.handle);
+                    }
+                }
+            } else {
+                // Inter-stage pipe from `j - 1` -> `j`.
+                var writers: u32 = 0;
+                if (seg_plans[j - 1].stdout_dest == .next_pipe) writers += 1;
+                if (seg_plans[j - 1].stderr_dest == .next_pipe) writers += 1;
+                rings[j - 1].upstream_writers_open = writers;
+                if (stdin_file) |f| {
+                    if (writers == 0) {
+                        f.close(self.io);
+                        stdin_file = null;
+                    } else {
+                        process_mod.setNonBlocking(f.handle);
+                    }
+                }
+            }
+
+            if (j + 1 < m and seg_plans[j + 1].input != .prev_pipe) {
+                if (plan.stdout_dest == .next_pipe) closeStagePipeFile(self.io, &stdout_file);
+                if (plan.stderr_dest == .next_pipe) closeStagePipeFile(self.io, &stderr_file);
+            }
+
+            if (stdout_file) |f| process_mod.setNonBlocking(f.handle);
+            if (stderr_file) |f| process_mod.setNonBlocking(f.handle);
+
+            stages.appendAssumeCapacity(.{
+                .child = child,
+                .child_id = child_id,
+                .own_pgid = own_pgid,
+                .stdin_file = stdin_file,
+                .stdout_file = stdout_file,
+                .stderr_file = stderr_file,
+                .stdin_bytes = stdin_bytes,
+                .stdin_owned = stdin_owned,
+            });
+        }
+
+        // 2. Drive the entire segment in a single non-blocking poll() loop with backpressure.
+        const pfds = try self.allocator.alloc(std.posix.pollfd, 3 * m);
+        defer self.allocator.free(pfds);
+        const fd_refs = try self.allocator.alloc(PosixFdRef, 3 * m);
+        defer self.allocator.free(fd_refs);
+
+        var timed_out = false;
+        var aborted = false;
+
+        while (true) {
+            // Propagate ring-buffer EOFs and downstream early exits before building pollfd set.
+            for (0..ring_count) |r_idx| {
+                const ring = &rings[r_idx];
+                if (seg_plans[r_idx + 1].input != .prev_pipe) continue;
+
+                if (ring.downstream_closed) {
+                    if (seg_plans[r_idx].stdout_dest == .next_pipe) {
+                        closeStagePipeFile(self.io, &stages.items[r_idx].stdout_file);
+                    }
+                    if (seg_plans[r_idx].stderr_dest == .next_pipe) {
+                        closeStagePipeFile(self.io, &stages.items[r_idx].stderr_file);
+                    }
+                    ring.upstream_writers_open = 0;
+                    ring.len = 0;
+                } else if (ring.upstream_writers_open == 0 and ring.len == 0) {
+                    closeStagePipeFile(self.io, &stages.items[r_idx + 1].stdin_file);
+                }
+            }
+
+            var nfds: usize = 0;
+            for (0..m) |j| {
+                const st = &stages.items[j];
+                const plan = seg_plans[j];
+
+                if (st.stdin_file) |f| {
+                    if (j > 0 and plan.input == .prev_pipe) {
+                        // Only poll POLLOUT when the ring buffer has bytes; with events=0
+                        // poll() still delivers POLLERR/POLLHUP immediately on early exit.
+                        const ev: i16 = if (rings[j - 1].len > 0) std.posix.POLL.OUT else 0;
+                        pfds[nfds] = .{ .fd = f.handle, .events = ev, .revents = 0 };
+                        fd_refs[nfds] = .{ .stage = j, .kind = .stdin };
+                        nfds += 1;
+                    } else if (st.stdin_offset < st.stdin_bytes.len) {
+                        pfds[nfds] = .{ .fd = f.handle, .events = std.posix.POLL.OUT, .revents = 0 };
+                        fd_refs[nfds] = .{ .stage = j, .kind = .stdin };
+                        nfds += 1;
+                    } else {
+                        closeStagePipeFile(self.io, &st.stdin_file);
+                    }
+                }
+
+                if (st.stdout_file) |f| {
+                    const is_internal_pipe = (plan.stdout_dest == .next_pipe and j + 1 < m and seg_plans[j + 1].input == .prev_pipe);
+                    if (!is_internal_pipe or rings[j].freeSpace() > 0) {
+                        pfds[nfds] = .{ .fd = f.handle, .events = std.posix.POLL.IN, .revents = 0 };
+                        fd_refs[nfds] = .{ .stage = j, .kind = .stdout };
+                        nfds += 1;
+                    }
+                }
+
+                if (st.stderr_file) |f| {
+                    const is_internal_pipe = (plan.stderr_dest == .next_pipe and j + 1 < m and seg_plans[j + 1].input == .prev_pipe);
+                    if (!is_internal_pipe or rings[j].freeSpace() > 0) {
+                        pfds[nfds] = .{ .fd = f.handle, .events = std.posix.POLL.IN, .revents = 0 };
+                        fd_refs[nfds] = .{ .stage = j, .kind = .stderr };
+                        nfds += 1;
+                    }
+                }
+            }
+
+            if (nfds == 0) break;
+
+            const poll_timeout = process_mod.remainingPollTimeoutMs(
+                self.io,
+                self.start_time,
+                self.total_timeout_ms,
+            ) orelse {
+                timed_out = true;
+                break;
+            };
+
+            const ready = std.posix.poll(pfds[0..nfds], poll_timeout) catch return error.IoError;
+            if (ready == 0) {
+                if (self.start_time != null) {
+                    timed_out = true;
+                    break;
+                }
+                continue;
+            }
+
+            for (0..nfds) |k| {
+                const rev = pfds[k].revents;
+                if (rev == 0) continue;
+
+                const ref = fd_refs[k];
+                const j = ref.stage;
+                const st = &stages.items[j];
+                const plan = seg_plans[j];
+
+                switch (ref.kind) {
+                    .stdin => {
+                        const is_ring_in = (j > 0 and plan.input == .prev_pipe);
+                        if ((rev & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
+                            closeStagePipeFile(self.io, &st.stdin_file);
+                            if (is_ring_in) {
+                                rings[j - 1].downstream_closed = true;
+                                rings[j - 1].len = 0;
+                                if (seg_plans[j - 1].stdout_dest == .next_pipe) {
+                                    closeStagePipeFile(self.io, &stages.items[j - 1].stdout_file);
+                                }
+                                if (seg_plans[j - 1].stderr_dest == .next_pipe) {
+                                    closeStagePipeFile(self.io, &stages.items[j - 1].stderr_file);
+                                }
+                                rings[j - 1].upstream_writers_open = 0;
+                            }
+                        } else if ((rev & std.posix.POLL.OUT) != 0) {
+                            if (st.stdin_file) |f| {
+                                if (is_ring_in) {
+                                    const ring = &rings[j - 1];
+                                    while (ring.len > 0) {
+                                        const slice = ring.readableSlice();
+                                        switch (process_mod.writeNonBlocking(f.handle, slice)) {
+                                            .wrote => |nw| ring.consume(nw),
+                                            .would_block => break,
+                                            .closed => {
+                                                closeStagePipeFile(self.io, &st.stdin_file);
+                                                ring.downstream_closed = true;
+                                                ring.len = 0;
+                                                if (seg_plans[j - 1].stdout_dest == .next_pipe) {
+                                                    closeStagePipeFile(self.io, &stages.items[j - 1].stdout_file);
+                                                }
+                                                if (seg_plans[j - 1].stderr_dest == .next_pipe) {
+                                                    closeStagePipeFile(self.io, &stages.items[j - 1].stderr_file);
+                                                }
+                                                ring.upstream_writers_open = 0;
+                                                break;
+                                            },
+                                        }
+                                    }
+                                    if (ring.upstream_writers_open == 0 and ring.len == 0) {
+                                        closeStagePipeFile(self.io, &st.stdin_file);
+                                    }
+                                } else {
+                                    while (st.stdin_offset < st.stdin_bytes.len) {
+                                        switch (process_mod.writeNonBlocking(f.handle, st.stdin_bytes[st.stdin_offset..])) {
+                                            .wrote => |nw| {
+                                                st.stdin_offset += nw;
+                                                if (st.stdin_offset >= st.stdin_bytes.len) {
+                                                    closeStagePipeFile(self.io, &st.stdin_file);
+                                                    break;
+                                                }
+                                            },
+                                            .would_block => break,
+                                            .closed => {
+                                                closeStagePipeFile(self.io, &st.stdin_file);
+                                                break;
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .stdout, .stderr => {
+                        const dest = if (ref.kind == .stdout) plan.stdout_dest else plan.stderr_dest;
+                        const file_slot = if (ref.kind == .stdout) &st.stdout_file else &st.stderr_file;
+                        const is_internal_pipe = (dest == .next_pipe and j + 1 < m and seg_plans[j + 1].input == .prev_pipe);
+
+                        if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                            if (is_internal_pipe) {
+                                const ring = &rings[j];
+                                var buf: [8192]u8 = undefined;
+                                while (ring.freeSpace() > 0) {
+                                    const f = file_slot.* orelse break;
+                                    const want = @min(buf.len, ring.freeSpace());
+                                    const nr = std.posix.read(f.handle, buf[0..want]) catch |err| switch (err) {
+                                        error.WouldBlock => break,
+                                        else => {
+                                            closeStagePipeFile(self.io, file_slot);
+                                            if (ring.upstream_writers_open > 0) ring.upstream_writers_open -= 1;
+                                            break;
+                                        },
+                                    };
+                                    if (nr == 0) {
+                                        closeStagePipeFile(self.io, file_slot);
+                                        if (ring.upstream_writers_open > 0) ring.upstream_writers_open -= 1;
+                                        break;
+                                    }
+                                    _ = ring.writeSlice(buf[0..nr]);
+                                }
+                            } else {
+                                var buf: [8192]u8 = undefined;
+                                while (true) {
+                                    const f = file_slot.* orelse break;
+                                    const nr = std.posix.read(f.handle, &buf) catch |err| switch (err) {
+                                        error.WouldBlock => break,
+                                        else => {
+                                            switch (dest) {
+                                                .capture_stdout => self.stdout_col.setIoError(self.io),
+                                                .capture_stderr => self.stderr_col.setIoError(self.io),
+                                                else => {},
+                                            }
+                                            closeStagePipeFile(self.io, file_slot);
+                                            aborted = true;
+                                            break;
+                                        },
+                                    };
+                                    if (nr == 0) {
+                                        closeStagePipeFile(self.io, file_slot);
+                                        break;
+                                    }
+                                    const ok = self.routeChunkPosix(
+                                        buf[0..nr],
+                                        dest,
+                                        output_files,
+                                        next_pipe_col,
+                                        max_bytes,
+                                        overflow,
+                                    );
+                                    if (!ok) {
+                                        closeStagePipeFile(self.io, file_slot);
+                                        aborted = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if ((rev & std.posix.POLL.NVAL) != 0) {
+                            closeStagePipeFile(self.io, file_slot);
+                            if (is_internal_pipe and rings[j].upstream_writers_open > 0) {
+                                rings[j].upstream_writers_open -= 1;
+                            }
+                        }
+                    },
+                }
+
+                if (aborted) break;
+            }
+
+            if (aborted) break;
+        }
+
+        if (timed_out) {
+            killAndReapPosixStages(self.io, stages.items);
+            return error.Timeout;
+        }
+
+        if (aborted or
+            self.stdout_col.collector.err != null or
+            self.stderr_col.collector.err != null or
+            next_pipe_col.collector.err != null)
+        {
+            killAndReapPosixStages(self.io, stages.items);
+            if (self.stdout_col.collector.err) |pipe_err| {
+                return mapExecError(process_mod.mapPipeError(pipe_err));
+            }
+            if (self.stderr_col.collector.err) |pipe_err| {
+                return mapExecError(process_mod.mapPipeError(pipe_err));
+            }
+            if (next_pipe_col.collector.err) |pipe_err| {
+                return mapExecError(process_mod.mapPipeError(pipe_err));
+            }
+            for (output_files.items) |of| {
+                if (of.err) |file_err| return file_err;
+            }
+            return error.IoError;
+        }
+
+        // 3. Reap all external stages in this segment while honoring the shared deadline.
+        if (self.start_time != null) {
+            var remaining = m;
+            var status: if (builtin.link_libc) c_int else i32 = 0;
+            while (remaining > 0) {
+                var reaped_any = false;
+                for (stages.items, 0..) |*st, j| {
+                    if (st.reaped) continue;
+                    const pid = st.child_id orelse {
+                        const term = st.child.wait(self.io) catch |err| {
+                            return mapExecError(process_mod.mapWaitError(err));
+                        };
+                        st.reaped = true;
+                        statuses_out[j] = process_mod.mapTerm(term);
+                        remaining -= 1;
+                        reaped_any = true;
+                        continue;
+                    };
+                    const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
+                    switch (std.posix.errno(rc)) {
+                        .SUCCESS => {
+                            if (rc > 0) {
+                                st.reaped = true;
+                                st.child.id = null;
+                                statuses_out[j] = process_mod.mapTerm(process_mod.statusToTermPosix(@bitCast(status)));
+                                remaining -= 1;
+                                reaped_any = true;
+                            }
+                        },
+                        .INTR => reaped_any = true,
+                        else => {
+                            const term = st.child.wait(self.io) catch |err| {
+                                return mapExecError(process_mod.mapWaitError(err));
+                            };
+                            st.reaped = true;
+                            statuses_out[j] = process_mod.mapTerm(term);
+                            remaining -= 1;
+                            reaped_any = true;
+                        },
+                    }
+                }
+                if (remaining == 0) break;
+                if (!reaped_any) {
+                    const rem_ms = process_mod.remainingPollTimeoutMs(
+                        self.io,
+                        self.start_time,
+                        self.total_timeout_ms,
+                    ) orelse {
+                        killAndReapPosixStages(self.io, stages.items);
+                        return error.Timeout;
+                    };
+                    const step_ms: i32 = @min(rem_ms, 5);
+                    _ = std.posix.poll(&.{}, step_ms) catch {};
+                }
+            }
+        } else {
+            for (stages.items, 0..) |*st, j| {
+                const term = st.child.wait(self.io) catch |err| {
+                    return mapExecError(process_mod.mapWaitError(err));
+                };
+                st.reaped = true;
+                statuses_out[j] = process_mod.mapTerm(term);
+            }
+        }
+    }
+
+    fn routeChunkPosix(
+        self: *Evaluator,
+        chunk: []const u8,
+        dest: StageDest,
+        output_files: *std.ArrayList(*SharedOutputFile),
+        next_pipe_col: *SharedCollector,
+        max_bytes: usize,
+        overflow: OverflowBehavior,
+    ) bool {
+        switch (dest) {
+            .discard => return true,
+            .capture_stdout => return self.stdout_col.append(self.io, self.allocator, chunk, max_bytes, overflow),
+            .capture_stderr => return self.stderr_col.append(self.io, self.allocator, chunk, max_bytes, overflow),
+            .inherit_stdout => {
+                std.Io.File.stdout().writeStreamingAll(self.io, chunk) catch return false;
+                return true;
+            },
+            .inherit_stderr => {
+                std.Io.File.stderr().writeStreamingAll(self.io, chunk) catch return false;
+                return true;
+            },
+            .file => |idx| return output_files.items[idx].writeChunk(self.io, chunk),
+            .next_pipe => return next_pipe_col.append(self.io, self.allocator, chunk, max_bytes, overflow),
+        }
+    }
+
+    fn readStdinFilePosix(self: *Evaluator, file: std.Io.File) EvalError![]u8 {
+        var list: std.ArrayList(u8) = .empty;
+        errdefer list.deinit(self.allocator);
+
+        const cap = @max(self.options.limits.max_output_bytes, 16 * 1024 * 1024);
+        var buf: [16 * 1024]u8 = undefined;
+        while (true) {
+            var iov = [_][]u8{&buf};
+            const n = file.readStreaming(self.io, &iov) catch |err| switch (process_mod.classifyReadError(err)) {
+                .eof, .canceled => break,
+                .io_err => return error.IoError,
+            };
+            if (n == 0) break;
+            if (list.items.len + n > cap) return error.OutputLimitExceeded;
+            try list.appendSlice(self.allocator, buf[0..n]);
+        }
+        return list.toOwnedSlice(self.allocator);
     }
 
     fn evalStandaloneBuiltin(
