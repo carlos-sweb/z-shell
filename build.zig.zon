@@ -1,0 +1,16 @@
+.{
+    .name = .z_shell,
+    .version = "0.1.0",
+    .fingerprint = 0xab1cafd97a736801,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "LICENSE",
+        "README.md",
+        "include",
+        "src",
+        "tests",
+    },
+}
