@@ -375,3 +375,67 @@ test "builtins: standalone builtin enforces active timeout_ms cleanly without le
     try std.testing.expect(stat.size < 400 * 512 * 1024);
     try tmp.dir.deleteFile(io, "out.bin");
 }
+
+test "builtins: rm -rf and cp -r never follow symlinks into external directories" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // External target directory that must remain completely untouched.
+    var ext_tmp = std.testing.tmpDir(.{});
+    defer ext_tmp.cleanup();
+    {
+        const f = try ext_tmp.dir.createFile(io, "keep.txt", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "precious-data");
+    }
+    const ext_path = try ext_tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(ext_path);
+
+    // Working directory containing symlinks pointing to `ext_path`.
+    var work_tmp = std.testing.tmpDir(.{});
+    defer work_tmp.cleanup();
+    const work_path = try work_tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(work_path);
+
+    // 1. Direct `rm -rf link_to_ext` unlinks only the symlink, leaving `ext_path/keep.txt` intact.
+    try work_tmp.dir.symLink(io, ext_path, "link_to_ext", .{});
+    {
+        var res = try zshell.execScript(allocator, io, "rm -rf link_to_ext", .{ .cwd = work_path });
+        defer res.deinit(allocator);
+        try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+    }
+    try std.testing.expectError(
+        error.FileNotFound,
+        work_tmp.dir.statFile(io, "link_to_ext", .{ .follow_symlinks = false }),
+    );
+    const keep1 = try ext_tmp.dir.readFileAlloc(io, "keep.txt", allocator, .limited(64));
+    defer allocator.free(keep1);
+    try std.testing.expectEqualStrings("precious-data", keep1);
+
+    // 2. `cp -r src dst` preserves nested symlinks without traversing into `ext_path`,
+    //    and `rm -rf src dst` deletes both trees while leaving `ext_path/keep.txt` intact.
+    try work_tmp.dir.createDir(io, "src", .default_dir);
+    {
+        var src_dir = try work_tmp.dir.openDir(io, "src", .{});
+        defer src_dir.close(io);
+        try src_dir.symLink(io, ext_path, "nested_link", .{});
+    }
+    {
+        var res = try zshell.execScript(allocator, io, "cp -r src dst", .{ .cwd = work_path });
+        defer res.deinit(allocator);
+        try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+    }
+    const dst_link_stat = try work_tmp.dir.statFile(io, "dst/nested_link", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, dst_link_stat.kind);
+
+    {
+        var res = try zshell.execScript(allocator, io, "rm -rf src dst", .{ .cwd = work_path });
+        defer res.deinit(allocator);
+        try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+    }
+    const keep2 = try ext_tmp.dir.readFileAlloc(io, "keep.txt", allocator, .limited(64));
+    defer allocator.free(keep2);
+    try std.testing.expectEqualStrings("precious-data", keep2);
+}

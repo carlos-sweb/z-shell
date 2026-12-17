@@ -224,7 +224,8 @@ fn populateFromProcSelfEnviron(allocator: std.mem.Allocator, vars: *std.process.
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(allocator);
 
-    const max_environ_bytes: usize = 2 * 1024 * 1024;
+    // Strict 1 MiB cap to prevent OOM from oversized environment blocks.
+    const max_environ_bytes: usize = 1 * 1024 * 1024;
     var chunk: [4096]u8 = undefined;
     while (raw.items.len < max_environ_bytes) {
         const n = std.posix.read(fd, &chunk) catch break;

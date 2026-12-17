@@ -6,7 +6,7 @@ const is_windows = builtin.os.tag == .windows;
 
 test "c_api: ABI version and extern struct layout invariants" {
     try std.testing.expectEqual(@as(u32, 1), c_api.zshell_abi_version());
-    try std.testing.expectEqualStrings("0.1.0", std.mem.span(c_api.zshell_version_string()));
+    try std.testing.expectEqualStrings("0.1.1", std.mem.span(c_api.zshell_version_string()));
     try std.testing.expectEqual(@sizeOf(c_int), @sizeOf(c_api.ZshellErr));
 
     // Verify expected C ABI layout and alignment guarantees for all extern structs

@@ -276,3 +276,16 @@ pub fn statAbsPath(io: std.Io, abs_path: []const u8) anyerror!FileStat {
     defer dir.close(io);
     return dir.statFile(io, ".", .{});
 }
+
+/// Stats an absolute path without following the final symlink component (`lstat` semantics).
+pub fn lstatAbsPath(io: std.Io, abs_path: []const u8) anyerror!FileStat {
+    if (try openParentAndBase(io, abs_path)) |pb| {
+        var parent_dir = pb.dir;
+        defer parent_dir.close(io);
+        return parent_dir.statFile(io, pb.base, .{ .follow_symlinks = false });
+    }
+    // Filesystem root (e.g. "/")
+    var dir = try std.Io.Dir.openDirAbsolute(io, abs_path, .{});
+    defer dir.close(io);
+    return dir.statFile(io, ".", .{ .follow_symlinks = false });
+}

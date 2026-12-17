@@ -421,7 +421,12 @@ fn toStdIo(mode: OutputMode) std.process.SpawnOptions.StdIo {
     };
 }
 
+pub fn setCloexec(fd: std.posix.fd_t) void {
+    _ = std.posix.system.fcntl(fd, std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC));
+}
+
 pub fn setNonBlocking(fd: std.posix.fd_t) void {
+    setCloexec(fd);
     const fl_rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
     if (std.posix.errno(fl_rc) != .SUCCESS) return;
     const fl_flags: usize = @intCast(fl_rc);
@@ -435,6 +440,25 @@ pub const NonBlockingWriteResult = union(enum) {
     closed,
 };
 
+fn drainPendingSigpipe(pipe_mask: *const std.posix.sigset_t) void {
+    if (comptime builtin.os.tag == .linux) {
+        const zero_ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+        _ = std.os.linux.syscall4(
+            .rt_sigtimedwait,
+            @intFromPtr(pipe_mask),
+            0,
+            @intFromPtr(&zero_ts),
+            std.os.linux.NSIG / 8,
+        );
+    } else if (comptime builtin.link_libc) {
+        const c_sigwait = struct {
+            extern "c" fn sigwait(set: *const std.posix.sigset_t, sig: *c_int) callconv(.c) c_int;
+        }.sigwait;
+        var sig: c_int = 0;
+        _ = c_sigwait(pipe_mask, &sig);
+    }
+}
+
 pub fn writeNonBlocking(fd: std.posix.fd_t, data: []const u8) NonBlockingWriteResult {
     if (data.len == 0) return .{ .wrote = 0 };
     const max_count: usize = switch (builtin.os.tag) {
@@ -442,12 +466,29 @@ pub fn writeNonBlocking(fd: std.posix.fd_t, data: []const u8) NonBlockingWriteRe
         .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => std.math.maxInt(i32),
         else => std.math.maxInt(isize),
     };
+
+    // Block SIGPIPE on the calling thread during write() so a closed downstream
+    // pipe returns EPIPE cleanly instead of terminating host processes with SIGPIPE,
+    // without mutating any process-wide signal handlers.
+    var pipe_mask = std.posix.sigemptyset();
+    std.posix.sigaddset(&pipe_mask, .PIPE);
+    var old_mask: std.posix.sigset_t = undefined;
+    std.posix.sigprocmask(std.posix.SIG.BLOCK, &pipe_mask, &old_mask);
+    const was_blocked = std.posix.sigismember(&old_mask, .PIPE);
+    defer if (!was_blocked) {
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, &old_mask, null);
+    };
+
     while (true) {
         const rc = std.posix.system.write(fd, data.ptr, @min(data.len, max_count));
         switch (std.posix.errno(rc)) {
             .SUCCESS => return .{ .wrote = @intCast(rc) },
             .INTR => continue,
             .AGAIN => return .would_block,
+            .PIPE => {
+                if (!was_blocked) drainPendingSigpipe(&pipe_mask);
+                return .closed;
+            },
             else => return .closed,
         }
     }
@@ -529,12 +570,20 @@ fn drainPosixPipe(
     overflow: OverflowBehavior,
     child_id: ?ChildId,
     own_pgid: bool,
+    hangup_or_err: bool,
 ) void {
     const f = file_slot.* orelse return;
     var buf: [8192]u8 = undefined;
+    var read_any = false;
     while (true) {
         const n = std.posix.read(f.handle, &buf) catch |err| switch (err) {
-            error.WouldBlock => return,
+            error.WouldBlock => {
+                if (hangup_or_err and !read_any) {
+                    f.close(io);
+                    file_slot.* = null;
+                }
+                return;
+            },
             else => {
                 collector.err = error.IoError;
                 f.close(io);
@@ -547,6 +596,7 @@ fn drainPosixPipe(
             file_slot.* = null;
             return;
         }
+        read_any = true;
         if (!appendCollectorChunk(allocator, collector, buf[0..n], max_bytes, overflow, child_id, own_pgid)) {
             f.close(io);
             file_slot.* = null;
@@ -731,6 +781,7 @@ fn execPosixPoll(
                     overflow,
                     child_id,
                     own_pgid,
+                    (rev & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0,
                 );
             } else if ((rev & std.posix.POLL.NVAL) != 0) {
                 if (stdout_file.*) |f| {
@@ -752,6 +803,7 @@ fn execPosixPoll(
                     overflow,
                     child_id,
                     own_pgid,
+                    (rev & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0,
                 );
             } else if ((rev & std.posix.POLL.NVAL) != 0) {
                 if (stderr_file.*) |f| {

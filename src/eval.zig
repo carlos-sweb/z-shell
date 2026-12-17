@@ -1864,8 +1864,9 @@ const Evaluator = struct {
         }
 
         fn consume(self: *PosixRingBuf, n: usize) void {
-            self.head = (self.head + n) % self.buf.len;
-            self.len -= n;
+            const take = @min(n, self.len);
+            self.head = (self.head + take) % self.buf.len;
+            self.len -= take;
         }
 
         fn writeSlice(self: *PosixRingBuf, data: []const u8) usize {
@@ -2236,14 +2237,22 @@ const Evaluator = struct {
                         const is_internal_pipe = (dest == .next_pipe and j + 1 < m and seg_plans[j + 1].input == .prev_pipe);
 
                         if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                            const hangup_or_err = (rev & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0;
                             if (is_internal_pipe) {
                                 const ring = &rings[j];
                                 var buf: [8192]u8 = undefined;
+                                var read_any = false;
                                 while (ring.freeSpace() > 0) {
                                     const f = file_slot.* orelse break;
                                     const want = @min(buf.len, ring.freeSpace());
                                     const nr = std.posix.read(f.handle, buf[0..want]) catch |err| switch (err) {
-                                        error.WouldBlock => break,
+                                        error.WouldBlock => {
+                                            if (hangup_or_err and !read_any) {
+                                                closeStagePipeFile(self.io, file_slot);
+                                                if (ring.upstream_writers_open > 0) ring.upstream_writers_open -= 1;
+                                            }
+                                            break;
+                                        },
                                         else => {
                                             closeStagePipeFile(self.io, file_slot);
                                             if (ring.upstream_writers_open > 0) ring.upstream_writers_open -= 1;
@@ -2255,14 +2264,21 @@ const Evaluator = struct {
                                         if (ring.upstream_writers_open > 0) ring.upstream_writers_open -= 1;
                                         break;
                                     }
+                                    read_any = true;
                                     _ = ring.writeSlice(buf[0..nr]);
                                 }
                             } else {
                                 var buf: [8192]u8 = undefined;
+                                var read_any = false;
                                 while (true) {
                                     const f = file_slot.* orelse break;
                                     const nr = std.posix.read(f.handle, &buf) catch |err| switch (err) {
-                                        error.WouldBlock => break,
+                                        error.WouldBlock => {
+                                            if (hangup_or_err and !read_any) {
+                                                closeStagePipeFile(self.io, file_slot);
+                                            }
+                                            break;
+                                        },
                                         else => {
                                             switch (dest) {
                                                 .capture_stdout => self.stdout_col.setIoError(self.io),
@@ -2278,6 +2294,7 @@ const Evaluator = struct {
                                         closeStagePipeFile(self.io, file_slot);
                                         break;
                                     }
+                                    read_any = true;
                                     const ok = self.routeChunkPosix(
                                         buf[0..nr],
                                         dest,
@@ -2600,24 +2617,21 @@ const Evaluator = struct {
         if (target.len == 0 or std.mem.indexOfScalar(u8, target, 0) != null) {
             return error.RedirectFailed;
         }
-        if (std.fs.path.isAbsolute(target)) {
-            return std.Io.Dir.openFileAbsolute(self.io, target, .{}) catch |err| {
-                return mapRedirectOpenError(err);
-            };
-        }
-        if (self.effectiveCwd()) |cwd_path| {
+        const file = if (std.fs.path.isAbsolute(target))
+            std.Io.Dir.openFileAbsolute(self.io, target, .{}) catch |err| return mapRedirectOpenError(err)
+        else if (self.effectiveCwd()) |cwd_path| blk: {
             var dir = if (std.fs.path.isAbsolute(cwd_path))
                 std.Io.Dir.openDirAbsolute(self.io, cwd_path, .{}) catch |err| return mapRedirectOpenError(err)
             else
                 std.Io.Dir.cwd().openDir(self.io, cwd_path, .{}) catch |err| return mapRedirectOpenError(err);
             defer dir.close(self.io);
-            return dir.openFile(self.io, target, .{}) catch |err| {
-                return mapRedirectOpenError(err);
-            };
+            break :blk dir.openFile(self.io, target, .{}) catch |err| return mapRedirectOpenError(err);
+        } else std.Io.Dir.cwd().openFile(self.io, target, .{}) catch |err| return mapRedirectOpenError(err);
+
+        if (comptime is_posix) {
+            process_mod.setCloexec(file.handle);
         }
-        return std.Io.Dir.cwd().openFile(self.io, target, .{}) catch |err| {
-            return mapRedirectOpenError(err);
-        };
+        return file;
     }
 
     fn openRedirectWrite(
@@ -2641,6 +2655,10 @@ const Evaluator = struct {
             break :blk dir.createFile(self.io, target, .{ .truncate = !append }) catch |err| return mapRedirectOpenError(err);
         } else std.Io.Dir.cwd().createFile(self.io, target, .{ .truncate = !append }) catch |err| return mapRedirectOpenError(err);
         errdefer file.close(self.io);
+
+        if (comptime is_posix) {
+            process_mod.setCloexec(file.handle);
+        }
 
         const start_offset: u64 = if (append)
             file.length(self.io) catch 0

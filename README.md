@@ -28,7 +28,7 @@ Requires **Zig 0.17+**. Add `z-shell` to your `build.zig.zon`:
 ```zig
 .dependencies = .{
     .z_shell = .{
-        .url = "https://github.com/carlos-sweb/z-shell/archive/refs/tags/v0.1.0.tar.gz",
+        .url = "https://github.com/carlos-sweb/z-shell/archive/refs/tags/v0.1.1.tar.gz",
         .hash = "...",
     },
 },
@@ -190,6 +190,14 @@ bash scripts/build-release.sh
 Prebuilt releases (`libzshell-vX.Y.Z.tar.gz`) include:
 - **9 static zero-libc targets**: `x86_64-linux-musl`, `aarch64-linux-musl`, `riscv64-linux-musl`, `aarch64-macos`, `x86_64-macos`, `x86_64-freebsd`, `aarch64-freebsd`, `x86_64-windows-gnu`, `aarch64-windows-gnu`
 - **5 dynamic targets**: `x86_64-linux-gnu`, `aarch64-linux-gnu`, `riscv64-linux-gnu`, `x86_64-windows-gnu`, `aarch64-windows-gnu`
+
+## Security Model & Non-Goals
+
+`z-shell` is designed to eliminate shell injection and bound resource usage when running trusted or semi-trusted commands:
+
+- **Injection prevention**: Tagged-template values (`execTemplate` / `zshell_ctx_exec_template`) are bound as atomic literal arguments unless explicitly marked `is_raw = true` (`ZSHELL_VAL_RAW`), and commands are never delegated to `/bin/sh` or `cmd.exe`.
+- **Resource limits & FD isolation**: Built-in `Limits` cap input length, AST depth, argv count, glob expansion, and captured output bytes (`max_output_bytes`), while internal pipes and redirection FDs use `O_CLOEXEC` and non-following (`lstat`) symlink handling in `rm -rf` and `cp -r`.
+- **Non-goal (not a full OS sandbox)**: `timeout_ms` terminates the spawned child and its process group (`kill(-pgid, SIGKILL)` on POSIX, `TerminateProcess` on Windows), which reliably stops normal command trees. It is **not** a kernel-level sandbox against adversarial binaries that deliberately call `setsid()` / `setpgid()`, fork detached daemons, or abuse filesystem/network privileges. For untrusted native binaries, combine `z-shell` with OS isolation (e.g., Linux namespaces/cgroups, seccomp, containers, or microVMs).
 
 ## License
 

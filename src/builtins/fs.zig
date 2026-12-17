@@ -129,7 +129,9 @@ pub fn runRm(ctx: *Context, argv: []const []const u8) BuiltinError!i32 {
             continue;
         }
 
-        const stat = mod.statAbsPath(ctx.io, abs) catch |err| {
+        // Use lstat semantics so symlinks to directories are unlinked directly
+        // without ever recursing into their target directory.
+        const stat = mod.lstatAbsPath(ctx.io, abs) catch |err| {
             if (force and err == error.FileNotFound) continue;
             try mod.writeErrFmt(ctx, "rm: cannot remove '{s}': {s}\n", .{ operand, @errorName(err) });
             exit_code = 1;
@@ -229,7 +231,10 @@ pub fn runCp(ctx: *Context, argv: []const []const u8) BuiltinError!i32 {
         const src_abs = try mod.resolvePath(ctx.allocator, ctx.io, ctx.env, src_raw);
         defer ctx.allocator.free(src_abs);
 
-        const src_stat = mod.statAbsPath(ctx.io, src_abs) catch |err| {
+        const src_stat = (if (recursive)
+            mod.lstatAbsPath(ctx.io, src_abs)
+        else
+            mod.statAbsPath(ctx.io, src_abs)) catch |err| {
             try mod.writeErrFmt(ctx, "cp: cannot stat '{s}': {s}\n", .{ src_raw, @errorName(err) });
             exit_code = 1;
             continue;
@@ -241,7 +246,13 @@ pub fn runCp(ctx: *Context, argv: []const []const u8) BuiltinError!i32 {
             ctx.allocator.dupe(u8, dst_abs) catch return error.OutOfMemory;
         defer ctx.allocator.free(target_abs);
 
-        if (src_stat.kind == .directory) {
+        if (src_stat.kind == .sym_link) {
+            copySymlink(ctx, src_abs, target_abs) catch |err| {
+                if (err == error.Timeout) return error.Timeout;
+                try mod.writeErrFmt(ctx, "cp: cannot copy symlink '{s}': {s}\n", .{ src_raw, @errorName(err) });
+                exit_code = 1;
+            };
+        } else if (src_stat.kind == .directory) {
             if (!recursive) {
                 try mod.writeErrFmt(ctx, "cp: -r not specified; omitting directory '{s}'\n", .{src_raw});
                 exit_code = 1;
@@ -648,10 +659,15 @@ fn removeTreeAbs(ctx: *const Context, abs_dir: []const u8) anyerror!void {
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
             try ctx.checkTimeout();
+            const entry_kind = if (entry.kind == .unknown)
+                (try dir.statFile(io, entry.name, .{ .follow_symlinks = false })).kind
+            else
+                entry.kind;
             const name_copy = try allocator.dupe(u8, entry.name);
             children.append(allocator, .{
                 .name = name_copy,
-                .is_dir = (entry.kind == .directory),
+                // Never follow symlinks when recursing; unlink them as files.
+                .is_dir = (entry_kind == .directory),
             }) catch |err| {
                 allocator.free(name_copy);
                 return err;
@@ -700,6 +716,22 @@ fn copySingleFile(ctx: *const Context, src_abs: []const u8, dst_abs: []const u8)
     }
 }
 
+fn copySymlink(ctx: *const Context, src_abs: []const u8, dst_abs: []const u8) anyerror!void {
+    const io = ctx.io;
+    try ctx.checkTimeout();
+
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.readLinkAbsolute(io, src_abs, &link_buf);
+    const link_target = link_buf[0..n];
+
+    if (try mod.openParentAndBase(io, dst_abs)) |pb| {
+        var parent_dir = pb.dir;
+        defer parent_dir.close(io);
+        parent_dir.deleteFile(io, pb.base) catch {};
+    }
+    try std.Io.Dir.symLinkAbsolute(io, link_target, dst_abs, .{});
+}
+
 fn copyDirRecursive(ctx: *const Context, src_abs: []const u8, dst_abs: []const u8) anyerror!void {
     const allocator = ctx.allocator;
     const io = ctx.io;
@@ -712,16 +744,21 @@ fn copyDirRecursive(ctx: *const Context, src_abs: []const u8, dst_abs: []const u
     var it = src_dir.iterate();
     while (try it.next(io)) |entry| {
         try ctx.checkTimeout();
+        const entry_kind = if (entry.kind == .unknown)
+            (try src_dir.statFile(io, entry.name, .{ .follow_symlinks = false })).kind
+        else
+            entry.kind;
+
         const src_child = try std.fs.path.join(allocator, &.{ src_abs, entry.name });
         defer allocator.free(src_child);
 
         const dst_child = try std.fs.path.join(allocator, &.{ dst_abs, entry.name });
         defer allocator.free(dst_child);
 
-        if (entry.kind == .directory) {
-            try copyDirRecursive(ctx, src_child, dst_child);
-        } else {
-            try copySingleFile(ctx, src_child, dst_child);
+        switch (entry_kind) {
+            .directory => try copyDirRecursive(ctx, src_child, dst_child),
+            .sym_link => try copySymlink(ctx, src_child, dst_child),
+            else => try copySingleFile(ctx, src_child, dst_child),
         }
     }
 }
@@ -741,13 +778,20 @@ fn moveEntryAbs(ctx: *const Context, src_abs: []const u8, dst_abs: []const u8) a
     src_parent.rename(src_pb.base, dst_parent, dst_pb.base, io) catch |err| {
         switch (@as(anyerror, err)) {
             error.RenameAcrossMountPoints, error.CrossDevice => {
-                const stat = try mod.statAbsPath(io, src_abs);
-                if (stat.kind == .directory) {
-                    try copyDirRecursive(ctx, src_abs, dst_abs);
-                    try removeTreeAbs(ctx, src_abs);
-                } else {
-                    try copySingleFile(ctx, src_abs, dst_abs);
-                    try src_parent.deleteFile(io, src_pb.base);
+                const stat = try mod.lstatAbsPath(io, src_abs);
+                switch (stat.kind) {
+                    .directory => {
+                        try copyDirRecursive(ctx, src_abs, dst_abs);
+                        try removeTreeAbs(ctx, src_abs);
+                    },
+                    .sym_link => {
+                        try copySymlink(ctx, src_abs, dst_abs);
+                        try src_parent.deleteFile(io, src_pb.base);
+                    },
+                    else => {
+                        try copySingleFile(ctx, src_abs, dst_abs);
+                        try src_parent.deleteFile(io, src_pb.base);
+                    },
                 }
                 return;
             },
